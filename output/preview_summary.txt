@@ -1,6 +1,6 @@
-Preview of 300 random images (rule v5), 2026-12-01 19:22 UTC
-white_background: 182
-lifestyle: 100
-do_not_use: 18
+Preview of 300 random images (rule v6), 2026-12-01 20:17 UTC
+white_background: 193
+lifestyle: 103
+do_not_use: 4
 failed: 0
-Time: 2.1 min
+Time: 3.1 min
