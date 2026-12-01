@@ -90,7 +90,7 @@ def download_feed():
     hostport, _, path = hostpath.partition("/")
     path = "/" + path
     host, _, port = hostport.partition(":")
-    print(f"Downloading feed from ftp://{host}{path} as {user}")
+    print("Downloading feed from FTP")
     last_err = None
     for attempt in range(3):
         try:
