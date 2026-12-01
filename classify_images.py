@@ -82,15 +82,20 @@ def download_feed():
         return
     if u.scheme != "ftp":
         sys.exit(f"FEED_URL must start with ftp://, http:// or https:// (got {u.scheme}://)")
-    user = urllib.parse.unquote(u.username or "anonymous")
-    pwd = urllib.parse.unquote(u.password or "")
-    path = urllib.parse.unquote(u.path)
-    print(f"Downloading feed from ftp://{u.hostname}{path}")
+    # Parse by hand so passwords containing / # % : ; [ { < etc. can be pasted as-is
+    rest = FEED_URL[len("ftp://"):]
+    creds, _, hostpath = rest.rpartition("@")
+    user, _, pwd = creds.partition(":")
+    user = user or "anonymous"
+    hostport, _, path = hostpath.partition("/")
+    path = "/" + path
+    host, _, port = hostport.partition(":")
+    print(f"Downloading feed from ftp://{host}{path} as {user}")
     last_err = None
     for attempt in range(3):
         try:
             with ftplib.FTP() as ftp:
-                ftp.connect(u.hostname, u.port or 21, timeout=120)
+                ftp.connect(host, int(port) if port else 21, timeout=120)
                 ftp.login(user, pwd)
                 ftp.set_pasv(True)
                 with open(FEED_FILE, "wb") as f:
