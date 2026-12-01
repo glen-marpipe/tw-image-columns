@@ -32,6 +32,8 @@ jobs:
           # Leave blank to auto-detect, or set e.g. ID_COLUMN: "id"
           ID_COLUMN: ""
           IMAGE_COLUMNS: ""
+          MAX_NEW_IMAGES: "400000"
+          WORKERS: "32"
         run: python classify_images.py
 
       - name: Save results
