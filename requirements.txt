@@ -1,2 +1,4 @@
 pillow==11.*
 requests==2.*
+rapidocr_onnxruntime==1.4.4
+numpy<3
