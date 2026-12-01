@@ -2,7 +2,7 @@ name: Update image columns
 
 on:
   schedule:
-    - cron: "17 16 * * *"   # every day at 16:17 UTC (09:17 Edmonton / 03:17 Sydney)
+    - cron: "0 13 * * *"    # every day at 13:00 UTC = 12:00am Sydney in summer (AEDT), 11:00pm in winter (AEST)
   workflow_dispatch:        # adds a "Run workflow" button
 
 permissions:
@@ -43,4 +43,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/image_cache.csv output/ || true
           git diff --cached --quiet || git commit -m "Update image columns"
+          git pull --rebase --autostash || true
           git push
