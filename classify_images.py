@@ -80,10 +80,13 @@ PRODUCT_MARGIN = 0.02    # the product's outline is widened by 2% before testing
 
 # Background check
 WHITE_LEVEL = int(os.environ.get("WHITE_LEVEL", "235"))
+PALE_LEVEL = int(os.environ.get("PALE_LEVEL", "215"))    # pale grey counts as background...
+PALE_TINT = int(os.environ.get("PALE_TINT", "12"))       # ...if it has (almost) no colour
+TOUCH_MIN = float(os.environ.get("TOUCH_MIN", "0.70"))   # one side may be touched (legs, shadow)
 EDGE_WIDTH = 0.03
 THUMB = 256
 
-RULE = "v6"
+RULE = "v7"
 CORNER = 0.08            # corner squares (8% of width/height)
 # Background rule v5 (tuned on the preview, Dec 2026):
 #   white_background = the outermost pixels on all four sides are white (BORDER_CLEAN),
@@ -165,11 +168,11 @@ def download_feed():
 def read_feed():
     with open(FEED_FILE, "rb") as f:
         text = f.read().decode("utf-8-sig", errors="replace")
-    try:
-        dialect = csv.Sniffer().sniff(text[:20000], delimiters=",\t|;")
-    except csv.Error:
-        dialect = csv.excel
-    rows = list(csv.DictReader(io.StringIO(text), dialect=dialect))
+    # Pick the delimiter from the header line only, then read with standard CSV quoting
+    # so descriptions containing line breaks stay inside their own row.
+    header = text.split("\n", 1)[0]
+    delim = max([",", "\t", "|", ";"], key=header.count)
+    rows = list(csv.DictReader(io.StringIO(text, newline=""), delimiter=delim))
     if not rows:
         sys.exit("The feed downloaded but contains no rows.")
     return rows, list(rows[0].keys())
@@ -356,6 +359,12 @@ def find_text(img):
     return dnu, desc
 
 
+def is_background(r, g, b):
+    """Pure white, or a pale colourless grey (light studio backdrops, soft shadows)."""
+    lo, hi = min(r, g, b), max(r, g, b)
+    return lo >= WHITE_LEVEL or (lo >= PALE_LEVEL and hi - lo <= PALE_TINT)
+
+
 def edge_white_shares(img):
     img = img.copy()
     img.thumbnail((THUMB, THUMB))
@@ -369,7 +378,7 @@ def edge_white_shares(img):
             for x in range(x0, x1):
                 r, g, b = px[x, y]
                 total += 1
-                if r >= WHITE_LEVEL and g >= WHITE_LEVEL and b >= WHITE_LEVEL:
+                if is_background(r, g, b):
                     white += 1
         return white / total if total else 0
 
@@ -408,7 +417,8 @@ def classify(url):
             has_text, text = find_text(img)             # 1. text check first
             if has_text:
                 cat, reason = DNU, "text"
-            elif min(borders) >= BORDER_CLEAN and mean_edge >= WHITE_EDGE_MEAN:
+            elif sum(x >= BORDER_CLEAN for x in borders) >= 3 and min(borders) >= TOUCH_MIN \
+                    and mean_edge >= WHITE_EDGE_MEAN:
                 cat, reason = WHITE, "whole product on white"
             elif is_band(borders):
                 cat, reason = WHITE, "edge-to-edge product on white"
@@ -516,9 +526,13 @@ def mode_merge(results_dir):
     n = {"white": 0, "life": 0, "dnu": 0, "pending": 0}
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["id", "white_background_images", "lifestyle_images", "do_not_use_images",
-                    "img_white_background", "img_lifestyle"])
+        w.writerow(["id", "main_image_type", "white_background_images", "lifestyle_images",
+                    "do_not_use_images", "img_white_background", "img_lifestyle"])
+        skipped = 0
         for row, urls in zip(rows, row_images):
+            if not urls or not (row.get(id_col) or "").strip():
+                skipped += 1            # broken row (e.g. a description split by a line break)
+                continue
             groups = {WHITE: [], LIFESTYLE: [], DNU: []}
             for u in urls:
                 c = category(u)
@@ -529,14 +543,15 @@ def mode_merge(results_dir):
             n["white"] += bool(groups[WHITE])
             n["life"] += bool(groups[LIFESTYLE])
             n["dnu"] += bool(groups[DNU])
-            w.writerow([row[id_col], ",".join(groups[WHITE]), ",".join(groups[LIFESTYLE]),
+            main = category(urls[0]) or ""
+            w.writerow([row[id_col], main, ",".join(groups[WHITE]), ",".join(groups[LIFESTYLE]),
                         ",".join(groups[DNU]), (groups[WHITE] or [""])[0], (groups[LIFESTYLE] or [""])[0]])
     os.replace(tmp, OUTPUT_FILE)
 
     cats = [category(u) for u in all_urls]
     summary = (
         f"Run finished {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())} (rule {RULE})\n"
-        f"Products: {len(rows)}\n"
+        f"Products: {len(rows) - skipped}\n"
         f"Unique images: {len(all_urls)} | white background: {cats.count(WHITE)} | "
         f"lifestyle: {cats.count(LIFESTYLE)} | do not use: {cats.count(DNU)} | "
         f"failed: {cats.count(FAILED)} | not yet checked with {RULE}: {cats.count(None)}\n"
@@ -544,6 +559,7 @@ def mode_merge(results_dir):
         f"Products with a lifestyle image: {n['life']}\n"
         f"Products with a do-not-use image: {n['dnu']}\n"
         f"Images checked this run: {added}\n"
+        f"Feed rows skipped (no id or no image link): {skipped}\n"
     )
     with open(SUMMARY_FILE, "w") as f:
         f.write(summary)
