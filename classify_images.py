@@ -4,16 +4,17 @@ Temple & Webster image classifier for Marpipe (rule v3)
 
 Every image in the feed is put in exactly ONE of three groups:
 
-  1. do_not_use        - the image shows readable text: words, measurements,
-                         dimension diagrams, infographics, captions, badges.
+  1. do_not_use        - the image shows meaningful text: measurements, dimension
+                         diagrams, infographics, feature callouts, large overlays.
                          This check runs FIRST, even for white backgrounds.
-  2. white_background  - no text, and the edges of the photo are mostly white.
-  3. lifestyle         - no text, and the edges are not mostly white.
+                         Also close-up crops on a white background (the product
+                         runs off the edge of the frame).
+  2. white_background  - no text, the whole product is in frame on white.
+  3. lifestyle         - everything else (scenes).
 
 Text is found with RapidOCR (an offline text detector + reader bundled with its
-models, no API key). A hit needs at least MIN_TEXT_CHARS letters/digits read with
-confidence >= MIN_TEXT_SCORE, which filters out patterns (rugs, wallpaper) that
-look a little like text.
+models, no API key). Only meaningful text counts (see rule v4 below): measurements,
+several pieces of text, or large text. Small logos and signatures are ignored.
 
 Modes (set by the workflow):
   python classify_images.py preview            check a random sample only and write
@@ -65,19 +66,37 @@ TIME_BUDGET_MIN = float(os.environ.get("TIME_BUDGET_MIN", "300"))
 PREVIEW_SIZE = int(os.environ.get("PREVIEW_SIZE", "300"))
 PREVIEW_SEED = os.environ.get("PREVIEW_SEED", "1")
 
-# Text check
+# Text check (rule v4, tuned on the first preview of real T&W images)
+# An image is do_not_use when the text found is MEANINGFUL:
+#   - a measurement ("120cm", "W270mm", "40x50") or 2+ numbers (dimension diagrams), or
+#   - 3+ separate pieces of text (infographics, labels, feature callouts), or
+#   - a phrase of 3+ words (captions such as "Shown in charcoal"), or
+#   - large text: a word at least BIG_TEXT_HEIGHT of the image height (headlines, overlays)
+# Small isolated text is ignored: artist signatures, small brand logos, book titles or
+# posters in the background of a room photo.
 OCR_SIDE = int(os.environ.get("OCR_SIDE", "640"))            # image is shrunk to this before reading
 MIN_TEXT_SCORE = float(os.environ.get("MIN_TEXT_SCORE", "0.80"))
-MIN_TEXT_CHARS = int(os.environ.get("MIN_TEXT_CHARS", "2"))
+BIG_TEXT_HEIGHT = float(os.environ.get("BIG_TEXT_HEIGHT", "0.04"))
+MIN_TEXT_PIECES = int(os.environ.get("MIN_TEXT_PIECES", "3"))
 
-# Background check (rule v2, tuned on a visual check of real T&W images)
+# Background check
 WHITE_LEVEL = int(os.environ.get("WHITE_LEVEL", "235"))
-EDGE_MEAN = float(os.environ.get("EDGE_MEAN", "0.70"))
-EDGE_MAX = float(os.environ.get("EDGE_MAX", "0.90"))
 EDGE_WIDTH = 0.03
 THUMB = 256
 
-RULE = "v3"
+RULE = "v5"
+CORNER = 0.08            # corner squares (8% of width/height)
+# Background rule v5 (tuned on the preview, Dec 2026):
+#   white_background = the outermost pixels on all four sides are white (BORDER_CLEAN),
+#                      i.e. the whole product is in frame, and the edge strips are mostly white
+#   close-up crop    = mostly white background but the product runs off the frame
+#                      -> do_not_use (Glen's decision), unless both bottom corners are
+#                      dark (a floor: that is a room scene -> lifestyle)
+BORDER_CLEAN = float(os.environ.get("BORDER_CLEAN", "0.95"))
+WHITE_EDGE_MEAN = float(os.environ.get("WHITE_EDGE_MEAN", "0.50"))
+CROP_EDGE_MEAN = float(os.environ.get("CROP_EDGE_MEAN", "0.45"))
+CROP_EDGE_MAX = float(os.environ.get("CROP_EDGE_MAX", "0.90"))
+MEASURE_RE = re.compile(r"\d\s*(mm|cm|m|kg|ml|l|in|°|\"|x\s*\d)\b|\b[whd]\s*\d{2,}", re.I)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 FEED_FILE = os.path.join(ROOT, "data", "feed.csv")
@@ -91,7 +110,7 @@ RESULTS_DIR = os.path.join(ROOT, "results")
 
 WHITE, LIFESTYLE, DNU, FAILED = "white_background", "lifestyle", "do_not_use", "failed"
 CATEGORIES = (WHITE, LIFESTYLE, DNU)
-CACHE_FIELDS = ["image_url", "category", "edges", "text", "rule", "checked_at"]
+CACHE_FIELDS = ["image_url", "category", "reason", "edges", "borders", "corners", "text", "rule", "checked_at"]
 
 ID_GUESSES = ["id", "sku", "product_id", "item_id", "g:id"]
 MAIN_IMAGE_GUESSES = ["image_link", "image_url", "image", "g:image_link", "main_image"]
@@ -262,14 +281,8 @@ def _init_worker():
     import logging
     logging.disable(logging.WARNING)
     from rapidocr_onnxruntime import RapidOCR
-    _ocr = RapidOCR(params={
-        "Global.use_cls": False,
-        "Global.max_side_len": OCR_SIDE,
-        "Det.limit_side_len": OCR_SIDE,
-        "Det.limit_type": "max",
-        "Global.intra_op_num_threads": 1,
-        "Global.inter_op_num_threads": 1,
-    })
+    _ocr = RapidOCR(use_cls=False, det_limit_side_len=OCR_SIDE, det_limit_type="max",
+                    max_side_len=OCR_SIDE, intra_op_num_threads=1, inter_op_num_threads=1)
 
 
 def _session():
@@ -290,18 +303,30 @@ def flatten_on_white(img):
 
 
 def find_text(img):
-    """Return the readable text found in the image ('' if none)."""
+    """Return (is_meaningful, description of the text found)."""
     import numpy as np
     small = img.copy()
     small.thumbnail((OCR_SIDE, OCR_SIDE))
     arr = np.asarray(small)[:, :, ::-1].copy()  # RGB -> BGR
-    result, _ = _ocr(arr)
-    hits = []
+    result, _ = _ocr(arr, use_cls=False)
+    pieces = []  # (text, height as share of image height)
     for box, txt, score in result or []:
-        chars = len(re.findall(r"[A-Za-z0-9]", txt or ""))
-        if float(score) >= MIN_TEXT_SCORE and chars >= MIN_TEXT_CHARS:
-            hits.append(txt.strip())
-    return " | ".join(hits)
+        txt = (txt or "").strip()
+        if float(score) < MIN_TEXT_SCORE or len(re.findall(r"[A-Za-z0-9]", txt)) < 2:
+            continue
+        ys = [p[1] for p in box]
+        pieces.append((txt, (max(ys) - min(ys)) / small.size[1]))
+    if not pieces:
+        return False, ""
+    numbers = [t for t, _ in pieces if re.fullmatch(r"[\d\s.,()°x×-]+", t) and len(re.findall(r"\d", t)) >= 2]
+    words3 = [t for t, _ in pieces if len(re.findall(r"[A-Za-z0-9]", t)) >= 3]
+    meaningful = (any(MEASURE_RE.search(t) for t, _ in pieces)
+                  or len(numbers) >= 2
+                  or len(words3) >= MIN_TEXT_PIECES
+                  or any(len(re.findall(r"[A-Za-z0-9]{2,}", t)) >= 3 for t, _ in pieces)   # a phrase / caption
+                  or any(h >= BIG_TEXT_HEIGHT and len(re.findall(r"[A-Za-z0-9]", t)) >= 3 for t, h in pieces))
+    desc = " | ".join(f"{t} ({h:.1%})" for t, h in pieces)
+    return meaningful, desc
 
 
 def edge_white_shares(img):
@@ -321,7 +346,12 @@ def edge_white_shares(img):
                     white += 1
         return white / total if total else 0
 
-    return [share(0, 0, w, eh), share(0, h - eh, w, h), share(0, 0, ew, h), share(w - ew, 0, w, h)]
+    edges = [share(0, 0, w, eh), share(0, h - eh, w, h), share(0, 0, ew, h), share(w - ew, 0, w, h)]
+    cw, ch = max(1, round(w * CORNER)), max(1, round(h * CORNER))
+    corners = [share(0, 0, cw, ch), share(w - cw, 0, w, ch), share(0, h - ch, cw, h), share(w - cw, h - ch, w, h)]
+    # outermost 2 pixel rows/columns: does the product run off the frame?
+    borders = [share(0, 0, w, 2), share(0, h - 2, w, h), share(0, 0, 2, h), share(w - 2, 0, w, h)]
+    return edges, corners, borders
 
 
 def classify(url):
@@ -335,16 +365,22 @@ def classify(url):
             img = Image.open(io.BytesIO(r.content))
             img.draft("RGB", (1024, 1024))
             img = flatten_on_white(img)
-            shares = edge_white_shares(img)
-            edges = "|".join(f"{x:.3f}" for x in shares)
-            text = find_text(img)                       # 1. text check first
-            if text:
-                cat = DNU
-            elif sum(shares) / 4 >= EDGE_MEAN and max(shares) >= EDGE_MAX:
-                cat = WHITE                             # 2. background check
+            shares, corners, borders = edge_white_shares(img)
+            mean_edge = sum(shares) / 4
+            has_text, text = find_text(img)             # 1. text check first
+            if has_text:
+                cat, reason = DNU, "text"
+            elif min(borders) >= BORDER_CLEAN and mean_edge >= WHITE_EDGE_MEAN:
+                cat, reason = WHITE, "whole product on white"
+            elif mean_edge >= CROP_EDGE_MEAN and max(shares) >= CROP_EDGE_MAX \
+                    and not (corners[2] < 0.5 and corners[3] < 0.5):
+                cat, reason = DNU, "close-up crop on white"
             else:
-                cat = LIFESTYLE
-            return {"image_url": url, "category": cat, "edges": edges, "text": text[:120]}
+                cat, reason = LIFESTYLE, "scene"
+            return {"image_url": url, "category": cat, "reason": reason,
+                    "edges": "|".join(f"{x:.3f}" for x in shares),
+                    "borders": "|".join(f"{x:.2f}" for x in borders),
+                    "corners": "|".join(f"{x:.2f}" for x in corners), "text": text[:160]}
         except Exception as e:
             last = e
             time.sleep(2 * (attempt + 1))
