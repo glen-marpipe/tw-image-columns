@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 13 * * *"    # every day at 13:00 UTC = 12:00am Sydney in summer (AEDT), 11:00pm in winter (AEST)
   workflow_dispatch:        # adds a "Run workflow" button
+    inputs:
+      mode:
+        description: "preview = check 300 random images only (changes nothing); full = update the feed columns"
+        type: choice
+        options: [preview, full]
+        default: preview
 
 permissions:
   contents: write
@@ -12,36 +18,91 @@ concurrency:
   group: image-columns
   cancel-in-progress: false
 
+env:
+  FEED_URL: ${{ secrets.FEED_URL }}
+  # Leave blank to auto-detect, or set e.g. ID_COLUMN: "id"
+  ID_COLUMN: ""
+  IMAGE_COLUMNS: ""
+
 jobs:
-  update:
+  preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'preview'
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Install
-        run: pip install -r requirements.txt
-
-      - name: Classify images
+        run: |
+          pip install -r requirements.txt
+          pip uninstall -y opencv-python && pip install opencv-python-headless
+      - name: Check a random sample
         env:
-          FEED_URL: ${{ secrets.FEED_URL }}
-          # Leave blank to auto-detect, or set e.g. ID_COLUMN: "id"
-          ID_COLUMN: ""
-          IMAGE_COLUMNS: ""
-          MAX_NEW_IMAGES: "400000"
-          WORKERS: "32"
-        run: python classify_images.py
-
-      - name: Save results
-        if: always()
+          PREVIEW_SIZE: "300"
+        run: python classify_images.py preview
+      - name: Save preview
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/image_cache.csv output/ || true
+          git add output/preview.csv output/preview_summary.txt
+          git diff --cached --quiet || git commit -m "Image preview"
+          git pull --rebase --autostash || true
+          git push
+
+  classify:
+    if: github.event_name == 'schedule' || inputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip uninstall -y opencv-python && pip install opencv-python-headless
+      - name: Classify this job's share of the images
+        run: python classify_images.py shard ${{ matrix.shard }} 10
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  merge:
+    needs: classify
+    if: always() && needs.classify.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install pillow requests
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # no artifacts when there were no new images
+        with:
+          pattern: shard-*
+          path: results
+          merge-multiple: true
+      - name: Combine results and rebuild the columns
+        run: python classify_images.py merge results
+      - name: Save results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/image_cache.csv output/image_columns.csv output/last_run.txt
           git diff --cached --quiet || git commit -m "Update image columns"
           git pull --rebase --autostash || true
           git push
