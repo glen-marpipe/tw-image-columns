@@ -1,8 +1,8 @@
-Run finished 2026-12-01 15:12 UTC
+Run finished 2026-12-01 17:13 UTC
 Products: 143395
-Unique images: 348227 | white background: 9737 | lifestyle: 10172 | failed: 91 | not yet checked: 328227
-Products with a white-background image: 4754
-Products with a lifestyle image: 4229
-Products with both: 2300 | with neither: 136712
-Products still waiting on unchecked images: 135587
-Images checked this run: 20000 in 20.4 min
+Unique images: 348227 | white background: 167857 | lifestyle: 179994 | failed: 376 | not yet checked: 0
+Products with a white-background image: 105714
+Products with a lifestyle image: 89915
+Products with both: 53554 | with neither: 1320
+Products still waiting on unchecked images: 0
+Images checked this run: 328318 in 102.6 min
