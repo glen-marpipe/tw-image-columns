@@ -22,7 +22,7 @@ env:
   FEED_URL: ${{ secrets.FEED_URL }}
   # Leave blank to auto-detect, or set e.g. ID_COLUMN: "id"
   ID_COLUMN: ""
-  IMAGE_COLUMNS: ""
+  IMAGE_COLUMNS: "image_link"
 
 jobs:
   preview:
