@@ -4,8 +4,9 @@ Temple & Webster image classifier for Marpipe (rule v3)
 
 Every image in the feed is put in exactly ONE of three groups:
 
-  1. do_not_use        - the image shows meaningful text: measurements, dimension
-                         diagrams, infographics, feature callouts, large overlays.
+  1. do_not_use        - measurements, dimension diagrams, badges, headlines or
+                         callouts placed beside the product. Text printed on the
+                         product itself (art titles, doormats, packaging) is fine.
                          This check runs FIRST, even for white backgrounds.
                          Also close-up crops on a white background (the product
                          runs off the edge of the frame).
@@ -13,8 +14,7 @@ Every image in the feed is put in exactly ONE of three groups:
   3. lifestyle         - everything else (scenes).
 
 Text is found with RapidOCR (an offline text detector + reader bundled with its
-models, no API key). Only meaningful text counts (see rule v4 below): measurements,
-several pieces of text, or large text. Small logos and signatures are ignored.
+models, no API key). See rule v6 below for which text counts.
 
 Modes (set by the workflow):
   python classify_images.py preview            check a random sample only and write
@@ -66,25 +66,24 @@ TIME_BUDGET_MIN = float(os.environ.get("TIME_BUDGET_MIN", "300"))
 PREVIEW_SIZE = int(os.environ.get("PREVIEW_SIZE", "300"))
 PREVIEW_SEED = os.environ.get("PREVIEW_SEED", "1")
 
-# Text check (rule v4, tuned on the first preview of real T&W images)
-# An image is do_not_use when the text found is MEANINGFUL:
-#   - a measurement ("120cm", "W270mm", "40x50") or 2+ numbers (dimension diagrams), or
-#   - 3+ separate pieces of text (infographics, labels, feature callouts), or
-#   - a phrase of 3+ words (captions such as "Shown in charcoal"), or
-#   - large text: a word at least BIG_TEXT_HEIGHT of the image height (headlines, overlays)
-# Small isolated text is ignored: artist signatures, small brand logos, book titles or
-# posters in the background of a room photo.
+# Text check (rule v6, Dec 2026: text printed ON the product is allowed)
+# An image is do_not_use when it has:
+#   - a measurement ("120cm", "W270mm", "40x50"), or
+#   - 2+ separate numbers (dimension diagrams), or
+#   - text OUTSIDE the product: badges ("Trim Kit Only"), headlines and feature callouts
+#     placed on the white background next to the product.
+# Text on the product itself (art print titles, a doormat or cushion with words,
+# packaging, signatures) and text inside room photos is allowed.
 OCR_SIDE = int(os.environ.get("OCR_SIDE", "640"))            # image is shrunk to this before reading
 MIN_TEXT_SCORE = float(os.environ.get("MIN_TEXT_SCORE", "0.80"))
-BIG_TEXT_HEIGHT = float(os.environ.get("BIG_TEXT_HEIGHT", "0.04"))
-MIN_TEXT_PIECES = int(os.environ.get("MIN_TEXT_PIECES", "3"))
+PRODUCT_MARGIN = 0.02    # the product's outline is widened by 2% before testing text position
 
 # Background check
 WHITE_LEVEL = int(os.environ.get("WHITE_LEVEL", "235"))
 EDGE_WIDTH = 0.03
 THUMB = 256
 
-RULE = "v5"
+RULE = "v6"
 CORNER = 0.08            # corner squares (8% of width/height)
 # Background rule v5 (tuned on the preview, Dec 2026):
 #   white_background = the outermost pixels on all four sides are white (BORDER_CLEAN),
@@ -93,7 +92,8 @@ CORNER = 0.08            # corner squares (8% of width/height)
 #                      -> do_not_use (Glen's decision), unless both bottom corners are
 #                      dark (a floor: that is a room scene -> lifestyle)
 BORDER_CLEAN = float(os.environ.get("BORDER_CLEAN", "0.95"))
-WHITE_EDGE_MEAN = float(os.environ.get("WHITE_EDGE_MEAN", "0.50"))
+WHITE_EDGE_MEAN = float(os.environ.get("WHITE_EDGE_MEAN", "0.25"))
+CROP_BORDER_MAX = float(os.environ.get("CROP_BORDER_MAX", "0.99"))  # a crop needs one truly white side
 CROP_EDGE_MEAN = float(os.environ.get("CROP_EDGE_MEAN", "0.45"))
 CROP_EDGE_MAX = float(os.environ.get("CROP_EDGE_MAX", "0.90"))
 MEASURE_RE = re.compile(r"\d\s*(mm|cm|m|kg|ml|l|in|°|\"|x\s*\d)\b|\b[whd]\s*\d{2,}", re.I)
@@ -302,31 +302,58 @@ def flatten_on_white(img):
     return img.convert("RGB")
 
 
+def product_box(small, text_boxes):
+    """Bounding box (x0, y0, x1, y1) of the largest non-white object, ignoring the text."""
+    import numpy as np
+    import cv2
+    a = np.asarray(small)
+    mask = (a < WHITE_LEVEL).any(axis=2).astype(np.uint8)
+    for x0, y0, x1, y1 in text_boxes:
+        mask[max(0, y0 - 2):y1 + 2, max(0, x0 - 2):x1 + 2] = 0
+    mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+    # fill enclosed areas so a frame counts together with everything inside it
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask = np.zeros_like(mask)
+    cv2.drawContours(mask, contours, -1, 1, thickness=-1)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return None
+    i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, w, h = stats[i, :4]
+    mx, my = PRODUCT_MARGIN * a.shape[1], PRODUCT_MARGIN * a.shape[0]
+    return (x - mx, y - my, x + w + mx, y + h + my)
+
+
 def find_text(img):
-    """Return (is_meaningful, description of the text found)."""
+    """Return (do_not_use, description of the text found)."""
     import numpy as np
     small = img.copy()
     small.thumbnail((OCR_SIDE, OCR_SIDE))
     arr = np.asarray(small)[:, :, ::-1].copy()  # RGB -> BGR
     result, _ = _ocr(arr, use_cls=False)
-    pieces = []  # (text, height as share of image height)
+    pieces = []  # (text, height share, box)
     for box, txt, score in result or []:
         txt = (txt or "").strip()
-        if float(score) < MIN_TEXT_SCORE or len(re.findall(r"[A-Za-z0-9]", txt)) < 2:
+        alnum = len(re.findall(r"[A-Za-z0-9]", txt))
+        if float(score) < MIN_TEXT_SCORE or alnum < 2:
             continue
-        ys = [p[1] for p in box]
-        pieces.append((txt, (max(ys) - min(ys)) / small.size[1]))
+        xs, ys = [p[0] for p in box], [p[1] for p in box]
+        pieces.append((txt, (max(ys) - min(ys)) / small.size[1],
+                       (int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)))))
     if not pieces:
         return False, ""
-    numbers = [t for t, _ in pieces if re.fullmatch(r"[\d\s.,()°x×-]+", t) and len(re.findall(r"\d", t)) >= 2]
-    words3 = [t for t, _ in pieces if len(re.findall(r"[A-Za-z0-9]", t)) >= 3]
-    meaningful = (any(MEASURE_RE.search(t) for t, _ in pieces)
-                  or len(numbers) >= 2
-                  or len(words3) >= MIN_TEXT_PIECES
-                  or any(len(re.findall(r"[A-Za-z0-9]{2,}", t)) >= 3 for t, _ in pieces)   # a phrase / caption
-                  or any(h >= BIG_TEXT_HEIGHT and len(re.findall(r"[A-Za-z0-9]", t)) >= 3 for t, h in pieces))
-    desc = " | ".join(f"{t} ({h:.1%})" for t, h in pieces)
-    return meaningful, desc
+    numbers = [t for t, _, _ in pieces if re.fullmatch(r"[\d\s.,()°x×-]+", t) and len(re.findall(r"\d", t)) >= 2]
+    pbox = product_box(small, [b for _, _, b in pieces])
+    outside = []
+    for t, _, (x0, y0, x1, y1) in pieces:
+        if len(re.findall(r"[A-Za-z0-9]", t)) < 3 and not re.search(r"\d\d", t):
+            continue
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        if pbox is None or not (pbox[0] <= cx <= pbox[2] and pbox[1] <= cy <= pbox[3]):
+            outside.append(t)
+    dnu = bool(any(MEASURE_RE.search(t) for t, _, _ in pieces) or len(numbers) >= 2 or outside)
+    desc = " | ".join(f"{t} ({h:.1%}{', outside' if t in outside else ''})" for t, h, _ in pieces)
+    return dnu, desc
 
 
 def edge_white_shares(img):
@@ -354,6 +381,17 @@ def edge_white_shares(img):
     return edges, corners, borders
 
 
+def is_band(borders):
+    """White bars on two opposite sides, product running evenly to the other two
+    (panoramic art, canvases, runners). Not a crop."""
+    t, b, l, r = borders
+    if t >= BORDER_CLEAN and b >= BORDER_CLEAN and l < BORDER_CLEAN and r < BORDER_CLEAN:
+        return abs(l - r) <= 0.1
+    if l >= BORDER_CLEAN and r >= BORDER_CLEAN and t < BORDER_CLEAN and b < BORDER_CLEAN:
+        return abs(t - b) <= 0.1
+    return False
+
+
 def classify(url):
     last = None
     for attempt in range(3):
@@ -372,7 +410,10 @@ def classify(url):
                 cat, reason = DNU, "text"
             elif min(borders) >= BORDER_CLEAN and mean_edge >= WHITE_EDGE_MEAN:
                 cat, reason = WHITE, "whole product on white"
+            elif is_band(borders):
+                cat, reason = WHITE, "edge-to-edge product on white"
             elif mean_edge >= CROP_EDGE_MEAN and max(shares) >= CROP_EDGE_MAX \
+                    and max(borders) >= CROP_BORDER_MAX \
                     and not (corners[2] < 0.5 and corners[3] < 0.5):
                 cat, reason = DNU, "close-up crop on white"
             else:
