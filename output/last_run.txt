@@ -1,7 +1,8 @@
-Run finished 2026-12-01 20:43 UTC (rule v6)
-Products: 143395
-Unique images: 80713 | white background: 53561 | lifestyle: 25327 | do not use: 1825 | failed: 0 | not yet checked with v6: 0
-Products with a white-background image: 89506
-Products with a lifestyle image: 49444
-Products with a do-not-use image: 3125
-Images checked this run: 80713
+Run finished 2026-12-02 02:58 UTC (rule v7)
+Products: 143472
+Unique images: 81782 | white background: 16843 | lifestyle: 7237 | do not use: 743 | failed: 0 | not yet checked with v7: 56959
+Products with a white-background image: 28004
+Products with a lifestyle image: 14059
+Products with a do-not-use image: 1341
+Images checked this run: 24823
+Feed rows skipped (no id or no image link): 0
