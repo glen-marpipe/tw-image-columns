@@ -1,8 +1,8 @@
-Run finished 2026-12-03 15:24 UTC (rule v7)
+Run finished 2026-12-04 14:28 UTC (rule v7)
 Products: 143309
 Unique images: 81771 | white background: 55279 | lifestyle: 24000 | do not use: 2492 | failed: 0 | not yet checked with v7: 0
 Products with a white-background image: 92167
 Products with a lifestyle image: 46763
 Products with a do-not-use image: 4379
-Images checked this run: 282
+Images checked this run: 0
 Feed rows skipped (no id or no image link): 0
