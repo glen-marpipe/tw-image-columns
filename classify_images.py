@@ -86,7 +86,7 @@ TOUCH_MIN = float(os.environ.get("TOUCH_MIN", "0.70"))   # one side may be touch
 EDGE_WIDTH = 0.03
 THUMB = 256
 
-RULE = "v7"
+RULE = "v8"
 CORNER = 0.08            # corner squares (8% of width/height)
 # Background rule v5 (tuned on the preview, Dec 2026):
 #   white_background = the outermost pixels on all four sides are white (BORDER_CLEAN),
@@ -111,8 +111,12 @@ PREVIEW_FILE = os.path.join(ROOT, "output", "preview.csv")
 PREVIEW_SUMMARY = os.path.join(ROOT, "output", "preview_summary.txt")
 RESULTS_DIR = os.path.join(ROOT, "results")
 
-WHITE, LIFESTYLE, DNU, FAILED = "white_background", "lifestyle", "do_not_use", "failed"
-CATEGORIES = (WHITE, LIFESTYLE, DNU)
+WHITE, LIFESTYLE, DNU, STUDIO, FAILED = "white_background", "lifestyle", "do_not_use", "studio", "failed"
+CATEGORIES = (WHITE, LIFESTYLE, DNU, STUDIO)
+# v8 settings
+PURE_LEVEL = int(os.environ.get("PURE_LEVEL", "248"))     # studio white is (almost) 255; room walls are not
+STUDIO_MAX_SD = float(os.environ.get("STUDIO_MAX_SD", "20"))
+STUDIO_MAX_BRIGHT = float(os.environ.get("STUDIO_MAX_BRIGHT", "200"))
 CACHE_FIELDS = ["image_url", "category", "reason", "edges", "borders", "corners", "text", "rule", "checked_at"]
 
 ID_GUESSES = ["id", "sku", "product_id", "item_id", "g:id"]
@@ -329,7 +333,7 @@ def product_box(small, text_boxes):
 
 def find_text(img):
     """Return (do_not_use, description of the text found)."""
-    import numpy as np
+    import numpy as np  # noqa
     small = img.copy()
     small.thumbnail((OCR_SIDE, OCR_SIDE))
     arr = np.asarray(small)[:, :, ::-1].copy()  # RGB -> BGR
@@ -346,17 +350,40 @@ def find_text(img):
     if not pieces:
         return False, ""
     numbers = [t for t, _, _ in pieces if re.fullmatch(r"[\d\s.,()°x×-]+", t) and len(re.findall(r"\d", t)) >= 2]
+    # a clock face only shows 1-12: not a dimension diagram
+    ints = [int(x) for t in numbers for x in re.findall(r"\d+", t)]
+    if ints and all(i <= 12 for i in ints):
+        numbers = []
     pbox = product_box(small, [b for _, _, b in pieces])
     outside = []
     for t, _, (x0, y0, x1, y1) in pieces:
         if len(re.findall(r"[A-Za-z0-9]", t)) < 3 and not re.search(r"\d\d", t):
             continue
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        if pbox is None or not (pbox[0] <= cx <= pbox[2] and pbox[1] <= cy <= pbox[3]):
-            outside.append(t)
+        if (pbox is None or not (pbox[0] <= cx <= pbox[2] and pbox[1] <= cy <= pbox[3])) \
+                and on_badge(np.asarray(small), (x0, y0, x1, y1)):
+            outside.append(t)   # text on a coloured box beside the product ("Trim Kit Only")
     dnu = bool(any(MEASURE_RE.search(t) for t, _, _ in pieces) or len(numbers) >= 2 or outside)
     desc = " | ".join(f"{t} ({h:.1%}{', outside' if t in outside else ''})" for t, h, _ in pieces)
     return dnu, desc
+
+
+def on_badge(a, box):
+    """True if the text sits on a solid coloured (non-white) box."""
+    import numpy as np
+    x0, y0, x1, y1 = box
+    pad = max(3, int((y1 - y0) * 0.6))
+    H, W = a.shape[:2]
+    X0, Y0, X1, Y1 = max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)
+    region = a[Y0:Y1, X0:X1].reshape(-1, 3).astype(int)
+    inner = np.zeros((Y1 - Y0, X1 - X0), bool)
+    inner[max(0, y0 - Y0):y1 - Y0, max(0, x0 - X0):x1 - X0] = True
+    ring = region[~inner.reshape(-1)]
+    if len(ring) < 20:
+        return False
+    med = np.median(ring, axis=0)
+    close = (np.abs(ring - med).max(axis=1) <= 40).mean()   # share of the ring in the box colour
+    return med.min() < 225 and close >= 0.6
 
 
 def is_background(r, g, b):
@@ -387,7 +414,35 @@ def edge_white_shares(img):
     corners = [share(0, 0, cw, ch), share(w - cw, 0, w, ch), share(0, h - ch, cw, h), share(w - cw, h - ch, w, h)]
     # outermost 2 pixel rows/columns: does the product run off the frame?
     borders = [share(0, 0, w, 2), share(0, h - 2, w, h), share(0, 0, 2, h), share(w - 2, 0, w, h)]
-    return edges, corners, borders
+
+    def stats(x0, y0, x1, y1):
+        """(share of pure studio white, mean grey level, spread, colourfulness)"""
+        n = pure = 0
+        vals, tint = [], 0
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                r, g, b = px[x, y]
+                n += 1
+                if min(r, g, b) >= PURE_LEVEL:
+                    pure += 1
+                vals.append((r + g + b) / 3)
+                tint += max(r, g, b) - min(r, g, b)
+        m = sum(vals) / n
+        sd = (sum((v - m) ** 2 for v in vals) / n) ** 0.5
+        return pure / n, m, sd, tint / n
+
+    edge_stats = [stats(0, 0, w, eh), stats(0, h - eh, w, h), stats(0, 0, ew, h), stats(w - ew, 0, w, h)]
+    border_stats = [stats(0, 0, w, 2), stats(0, h - 2, w, h), stats(0, 0, 2, h), stats(w - 2, 0, w, h)]
+    return edges, corners, borders, edge_stats, border_stats
+
+
+def is_studio(border_stats):
+    """Plain dark or grey studio backdrop: all four sides one even, colourless tone."""
+    means = [m for _, m, _, _ in border_stats]
+    return (all(sd <= STUDIO_MAX_SD for _, _, sd, _ in border_stats)
+            and all(t <= 15 for _, _, _, t in border_stats)
+            and max(means) - min(means) <= 45
+            and sum(means) / 4 < STUDIO_MAX_BRIGHT)
 
 
 def is_band(borders):
@@ -412,7 +467,9 @@ def classify(url):
             img = Image.open(io.BytesIO(r.content))
             img.draft("RGB", (1024, 1024))
             img = flatten_on_white(img)
-            shares, corners, borders = edge_white_shares(img)
+            shares, corners, borders, edge_stats, border_stats = edge_white_shares(img)
+            pure_edges = [p for p, _, _, _ in edge_stats]
+            pure_borders = [p for p, _, _, _ in border_stats]
             mean_edge = sum(shares) / 4
             has_text, text = find_text(img)             # 1. text check first
             if has_text:
@@ -422,10 +479,13 @@ def classify(url):
                 cat, reason = WHITE, "whole product on white"
             elif is_band(borders):
                 cat, reason = WHITE, "edge-to-edge product on white"
-            elif mean_edge >= CROP_EDGE_MEAN and max(shares) >= CROP_EDGE_MAX \
-                    and max(borders) >= CROP_BORDER_MAX \
+            elif sum(pure_edges) / 4 >= CROP_EDGE_MEAN and max(pure_edges) >= CROP_EDGE_MAX \
+                    and max(pure_borders) >= CROP_BORDER_MAX \
                     and not (corners[2] < 0.5 and corners[3] < 0.5):
+                # judged on PURE studio white only, so bright white-walled rooms stay lifestyle
                 cat, reason = DNU, "close-up crop on white"
+            elif is_studio(border_stats):
+                cat, reason = STUDIO, "plain dark or grey studio backdrop"
             else:
                 cat, reason = LIFESTYLE, "scene"
             return {"image_url": url, "category": cat, "reason": reason,
@@ -523,17 +583,18 @@ def mode_merge(results_dir):
 
     os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     tmp = OUTPUT_FILE + ".tmp"
-    n = {"white": 0, "life": 0, "dnu": 0, "pending": 0}
+    n = {"white": 0, "life": 0, "dnu": 0, "studio": 0, "pending": 0}
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["id", "main_image_type", "white_background_images", "lifestyle_images",
-                    "do_not_use_images", "img_white_background", "img_lifestyle"])
+                    "do_not_use_images", "img_white_background", "img_lifestyle",
+                    "studio_images", "img_studio"])
         skipped = 0
         for row, urls in zip(rows, row_images):
             if not urls or not (row.get(id_col) or "").strip():
                 skipped += 1            # broken row (e.g. a description split by a line break)
                 continue
-            groups = {WHITE: [], LIFESTYLE: [], DNU: []}
+            groups = {WHITE: [], LIFESTYLE: [], DNU: [], STUDIO: []}
             for u in urls:
                 c = category(u)
                 if c in groups:
@@ -543,9 +604,11 @@ def mode_merge(results_dir):
             n["white"] += bool(groups[WHITE])
             n["life"] += bool(groups[LIFESTYLE])
             n["dnu"] += bool(groups[DNU])
+            n["studio"] += bool(groups[STUDIO])
             main = category(urls[0]) or ""
             w.writerow([row[id_col], main, ",".join(groups[WHITE]), ",".join(groups[LIFESTYLE]),
-                        ",".join(groups[DNU]), (groups[WHITE] or [""])[0], (groups[LIFESTYLE] or [""])[0]])
+                        ",".join(groups[DNU]), (groups[WHITE] or [""])[0], (groups[LIFESTYLE] or [""])[0],
+                        ",".join(groups[STUDIO]), (groups[STUDIO] or [""])[0]])
     os.replace(tmp, OUTPUT_FILE)
 
     cats = [category(u) for u in all_urls]
@@ -553,11 +616,12 @@ def mode_merge(results_dir):
         f"Run finished {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())} (rule {RULE})\n"
         f"Products: {len(rows) - skipped}\n"
         f"Unique images: {len(all_urls)} | white background: {cats.count(WHITE)} | "
-        f"lifestyle: {cats.count(LIFESTYLE)} | do not use: {cats.count(DNU)} | "
+        f"lifestyle: {cats.count(LIFESTYLE)} | do not use: {cats.count(DNU)} | studio: {cats.count(STUDIO)} | "
         f"failed: {cats.count(FAILED)} | not yet checked with {RULE}: {cats.count(None)}\n"
         f"Products with a white-background image: {n['white']}\n"
         f"Products with a lifestyle image: {n['life']}\n"
         f"Products with a do-not-use image: {n['dnu']}\n"
+        f"Products with a studio-backdrop image: {n['studio']}\n"
         f"Images checked this run: {added}\n"
         f"Feed rows skipped (no id or no image link): {skipped}\n"
     )
