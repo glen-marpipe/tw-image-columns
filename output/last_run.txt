@@ -1,4 +1,4 @@
-Run finished 2026-12-09 15:08 UTC (rule v8)
+Run finished 2026-12-10 14:58 UTC (rule v8)
 Products: 143517
 Unique images: 81798 | white background: 55855 | lifestyle: 24957 | do not use: 610 | studio: 376 | failed: 0 | not yet checked with v8: 0
 Products with a white-background image: 93054
