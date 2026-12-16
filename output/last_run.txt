@@ -1,9 +1,9 @@
-Run finished 2026-12-15 17:43 UTC (rule v8)
-Products: 143792
-Unique images: 82045 | white background: 55936 | lifestyle: 25045 | do not use: 690 | studio: 374 | failed: 0 | not yet checked with v8: 0
-Products with a white-background image: 93033
-Products with a lifestyle image: 49110
-Products with a do-not-use image: 1066
-Products with a studio-backdrop image: 583
-Images checked this run: 922
+Run finished 2026-12-16 13:54 UTC (rule v8)
+Products: 144242
+Unique images: 82118 | white background: 56024 | lifestyle: 25040 | do not use: 683 | studio: 371 | failed: 0 | not yet checked with v8: 0
+Products with a white-background image: 93484
+Products with a lifestyle image: 49115
+Products with a do-not-use image: 1063
+Products with a studio-backdrop image: 580
+Images checked this run: 847
 Feed rows skipped (no id or no image link): 0
